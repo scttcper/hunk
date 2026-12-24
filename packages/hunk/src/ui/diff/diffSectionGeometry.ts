@@ -319,29 +319,31 @@ export function measureDiffSectionGeometry(
     }
 
     const height = measurePlannedDiffSectionRowHeight(row, rowHeightOptions);
-    const stableKeys = [
-      row.stableKey,
-      ...(row.kind === "diff-row" ? (row.stableAliasKeys ?? []) : []),
-    ];
+    const stableKeys = [row.stableKey];
+    if (row.kind === "diff-row" && row.stableAliasKeys) {
+      for (const alias of row.stableAliasKeys) stableKeys.push(alias);
+    }
     const noteId =
       row.kind === "inline-note" && row.note.source !== "draft"
         ? row.note.thread?.noteId
         : undefined;
     const rowBoundsEntry: DiffSectionRowBounds = {
       key: row.key,
-      ...(noteId ? { noteTarget: { noteId, hunkIndex: row.hunkIndex } } : {}),
       stableKey: row.stableKey,
       stableKeys,
-      ...(row.kind === "diff-row" &&
-      (row.row.type === "split-line" || row.row.type === "unified-line") &&
-      row.row.expandedGapKey
-        ? { expandedGapKey: row.row.expandedGapKey }
-        : {}),
       // Record both the starting top and the measured height so callers can translate between
       // scroll positions and stable review-row identities across wrap/layout changes.
       top: bodyHeight,
       height,
     };
+    if (noteId) rowBoundsEntry.noteTarget = { noteId, hunkIndex: row.hunkIndex };
+    if (
+      row.kind === "diff-row" &&
+      (row.row.type === "split-line" || row.row.type === "unified-line") &&
+      row.row.expandedGapKey
+    ) {
+      rowBoundsEntry.expandedGapKey = row.row.expandedGapKey;
+    }
     rowBounds.push(rowBoundsEntry);
     rowBoundsByKey.set(row.key, rowBoundsEntry);
     for (const stableKey of stableKeys) {
