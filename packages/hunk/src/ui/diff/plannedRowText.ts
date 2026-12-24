@@ -327,11 +327,11 @@ export function renderCodeOnlyPlannedRowText(
 
   if (!wrapLines) {
     const leftText =
-      preparedRow.left.kind === "empty"
+      side === "right" || preparedRow.left.kind === "empty"
         ? ""
         : cellCodeText(preparedRow.left.spans, codeHorizontalOffset);
     const rightText =
-      preparedRow.right.kind === "empty"
+      side === "left" || preparedRow.right.kind === "empty"
         ? ""
         : cellCodeText(preparedRow.right.spans, codeHorizontalOffset);
 

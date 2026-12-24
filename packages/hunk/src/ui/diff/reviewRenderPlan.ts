@@ -122,14 +122,12 @@ function lineRows(rows: DiffRow[]) {
 /** Deduplicate stable row anchors while preserving the preferred resolution order. */
 function uniqueStableKeys(keys: Array<string | undefined>) {
   const next: string[] = [];
-  const seen = new Set<string>();
 
   for (const key of keys) {
-    if (!key || seen.has(key)) {
+    if (!key || next.includes(key)) {
       continue;
     }
 
-    seen.add(key);
     next.push(key);
   }
 
@@ -227,15 +225,9 @@ function diffRowStableKeys(row: DiffRow) {
   }
 
   if (row.type === "split-line") {
-    const contextKey = contextLineStableKey(
-      row.hunkIndex,
-      row.left.lineNumber,
-      row.right.lineNumber,
-    );
-
     if (row.left.kind === "context" && row.right.kind === "context") {
       return uniqueStableKeys([
-        contextKey,
+        contextLineStableKey(row.hunkIndex, row.left.lineNumber, row.right.lineNumber),
         newLineStableKey(row.hunkIndex, row.right.lineNumber),
         oldLineStableKey(row.hunkIndex, row.left.lineNumber),
       ]);
@@ -249,15 +241,9 @@ function diffRowStableKeys(row: DiffRow) {
     ]);
   }
 
-  const contextKey = contextLineStableKey(
-    row.hunkIndex,
-    row.cell.oldLineNumber,
-    row.cell.newLineNumber,
-  );
-
   if (row.cell.kind === "context") {
     return uniqueStableKeys([
-      contextKey,
+      contextLineStableKey(row.hunkIndex, row.cell.oldLineNumber, row.cell.newLineNumber),
       newLineStableKey(row.hunkIndex, row.cell.newLineNumber),
       oldLineStableKey(row.hunkIndex, row.cell.oldLineNumber),
     ]);
@@ -331,8 +317,9 @@ function findInlineNoteAnchorRow(rows: DiffRow[], note: VisibleAgentNote) {
 }
 
 function buildInlineVisibleNotePlacements(rows: DiffRow[], visibleAgentNotes: VisibleAgentNote[]) {
-  const fileLineRows = lineRows(rows);
   const placementsByAnchor = new Map<string, InlineVisibleNotePlacement[]>();
+  if (visibleAgentNotes.length === 0) return placementsByAnchor;
+  const fileLineRows = lineRows(rows);
 
   for (const note of visibleAgentNotes) {
     const anchorRow = findInlineNoteAnchorRow(rows, note);
@@ -394,8 +381,9 @@ function rangeGuideContinuationRowKeys(
   rows: DiffRow[],
   placementsByAnchor: Map<string, InlineVisibleNotePlacement[]>,
 ) {
-  const lineRowIndexByKey = new Map(lineRows(rows).map((row, index) => [row.key, index]));
   const continuationRowKeys = new Set<string>();
+  if (placementsByAnchor.size === 0) return continuationRowKeys;
+  const lineRowIndexByKey = new Map(lineRows(rows).map((row, index) => [row.key, index]));
 
   for (const placements of placementsByAnchor.values()) {
     for (const placement of placements) {
@@ -492,7 +480,8 @@ export function buildReviewRenderPlan({
       }),
     );
 
-    const anchoredNotes = placementsByAnchor.get(row.key) ?? [];
+    const anchoredNotes = placementsByAnchor.get(row.key);
+    if (!anchoredNotes) continue;
     let remainingRootNotes = anchoredNotes.reduce(
       (count, placement) => count + ((placement.note.thread?.depth ?? 0) === 0 ? 1 : 0),
       0,

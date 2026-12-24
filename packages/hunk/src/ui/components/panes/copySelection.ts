@@ -572,6 +572,14 @@ export function renderCopySelectionText({
         : renderCodeOnlyPlannedRowText;
       const renderedLines = renderRowText(row, rowTextOptions);
 
+      // Only the two endpoint rows need terminal column layout and clipping.
+      if (rowTop > startRow && rowTop + renderedLines.length <= endRow) {
+        for (const text of renderedLines) {
+          const line = trimCopiedLine(text);
+          if (copyDecorations || line) lines.push(line);
+        }
+        continue;
+      }
       const globalColumnOffset = resolveCopyVisualLineOffset({
         context,
         copySide,
