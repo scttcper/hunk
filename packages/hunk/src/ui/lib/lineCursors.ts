@@ -7,103 +7,19 @@
 
 import type { DiffFile } from "../../core/changeset/model";
 import type { UserNoteLineTarget } from "../../core/liveComments";
-import type { DiffSectionGeometry, DiffSectionRowBounds } from "../diff/diffSectionGeometry";
-import {
-  contextLineStableKeySides,
-  contextLineStableKeyTarget,
-  lineStableKey,
-  lineStableKeyTarget,
-} from "../diff/reviewRenderPlan";
+import type { DiffSectionGeometry } from "../diff/diffSectionGeometry";
+import { buildReviewNavigation } from "./reviewVerticalStops";
+import { navigationPosition, type LineCursor } from "./navigationPositions";
+import { contextLineStableKeySides, lineStableKey } from "../diff/reviewRenderPlan";
 import type { VerticalBounds } from "./diffSpatial";
 
-export interface LineCursor {
-  fileId: string;
-  hunkIndex: number;
-  /** The render plan's anchor for this row, shared with reveal and highlight lookups. */
-  stableKey: string;
-  target: UserNoteLineTarget;
-  /** Exact collapsed gap that produced this cursor, when it is a revealed source line. */
-  expandedGapKey?: string;
-}
+export type { LineCursor } from "./navigationPositions";
 
 export const EMPTY_LINE_CURSORS: LineCursor[] = [];
 
-const cursorsBySectionGeometry = new WeakMap<DiffSectionGeometry, LineCursor[]>();
-const indexesByCursorList = new WeakMap<LineCursor[], Map<string, number>>();
-
-/** Index one cursor list by position, so stepping does not rescan the changeset per keypress. */
-function cursorIndexes(cursors: LineCursor[]) {
-  let indexes = indexesByCursorList.get(cursors);
-  if (!indexes) {
-    indexes = new Map(cursors.map((cursor, index) => [cursorId(cursor), index]));
-    indexesByCursorList.set(cursors, indexes);
-  }
-  return indexes;
-}
-
-/** Identify one navigable line across the whole review stream. */
-function cursorId(cursor: LineCursor) {
-  return `${cursor.fileId}\u0000${cursor.stableKey}`;
-}
-
-/** Enumerate the navigable stops one measured row renders, left to right. */
-function rowLineCursors(fileId: string, bounds: DiffSectionRowBounds): LineCursor[] {
-  // A context row shows one source line on both sides, so its sided anchors name the same position.
-  const context = contextLineStableKeyTarget(bounds.stableKey);
-  if (context) {
-    const { hunkIndex, ...target } = context;
-    return [
-      {
-        fileId,
-        hunkIndex,
-        stableKey: bounds.stableKey,
-        target,
-        ...(bounds.expandedGapKey ? { expandedGapKey: bounds.expandedGapKey } : {}),
-      },
-    ];
-  }
-
-  const cursors: LineCursor[] = [];
-  for (const stableKey of bounds.stableKeys) {
-    const anchor = lineStableKeyTarget(stableKey);
-    if (!anchor) {
-      continue;
-    }
-
-    const { hunkIndex, ...target } = anchor;
-    cursors.push({
-      fileId,
-      hunkIndex,
-      stableKey,
-      target,
-      ...(bounds.expandedGapKey ? { expandedGapKey: bounds.expandedGapKey } : {}),
-    });
-  }
-
-  return cursors;
-}
-
-/** List one file's cursors, reusing the last result while its measured rows are unchanged. */
-function fileLineCursors(file: DiffFile, geometry: DiffSectionGeometry): LineCursor[] {
-  const cached = cursorsBySectionGeometry.get(geometry);
-  if (cached) {
-    return cached;
-  }
-
-  const cursors = geometry.rowBounds.flatMap((bounds) => rowLineCursors(file.id, bounds));
-  cursorsBySectionGeometry.set(geometry, cursors);
-  return cursors;
-}
-
-/** Flatten the measured review stream into one ordered line cursor list. */
-export function buildLineCursors(
-  files: DiffFile[],
-  sectionGeometry: DiffSectionGeometry[],
-): LineCursor[] {
-  return files.flatMap((file, index) => {
-    const geometry = sectionGeometry[index];
-    return geometry ? fileLineCursors(file, geometry) : [];
-  });
+/** Project only line cursors for callers that do not need mixed stops. */
+export function buildLineCursors(files: DiffFile[], sections: DiffSectionGeometry[]) {
+  return buildReviewNavigation(files, sections, true).cursors;
 }
 
 /** Reuse the previous ordered cursor list when remeasurement preserved every navigation target. */
@@ -173,7 +89,9 @@ export function findNextLineCursor(
   current: LineCursor | null,
   delta: number,
 ): LineCursor | null {
-  const currentIndex = current ? (cursorIndexes(cursors).get(cursorId(current)) ?? -1) : -1;
+  const currentIndex = current
+    ? navigationPosition(cursors, current.fileId, current.stableKey)
+    : -1;
   if (currentIndex < 0) {
     return cursors[0] ?? null;
   }
@@ -184,7 +102,7 @@ export function findNextLineCursor(
 
 /** Check whether one cursor still names a row the review stream renders. */
 export function hasLineCursor(cursors: LineCursor[], cursor: LineCursor | null) {
-  return cursor !== null && cursorIndexes(cursors).has(cursorId(cursor));
+  return cursor !== null && navigationPosition(cursors, cursor.fileId, cursor.stableKey) >= 0;
 }
 
 /** Keep a cursor pointing at a real line after filtering or a reload retires the one it was on. */

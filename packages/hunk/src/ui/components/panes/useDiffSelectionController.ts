@@ -34,6 +34,7 @@ import {
   projectCommentSelection,
   renderCopySelectionText,
   resolveCopySelectionSide,
+  sameSelectionRows,
   type CopySelectionContext,
   type CopySelectionDrag,
   type CopySelectionPoint,
@@ -134,12 +135,17 @@ export function useDiffSelectionController({
   }, []);
 
   const previousSelectionGeometryKeyRef = useRef(selectionGeometryKey);
+  const previousSectionsRef = useRef(sectionGeometry);
   useLayoutEffect(() => {
-    if (previousSelectionGeometryKeyRef.current !== selectionGeometryKey) {
+    if (
+      previousSelectionGeometryKeyRef.current !== selectionGeometryKey ||
+      !sameSelectionRows(previousSectionsRef.current, sectionGeometry)
+    ) {
       clearSelection();
-      previousSelectionGeometryKeyRef.current = selectionGeometryKey;
     }
-  }, [clearSelection, selectionGeometryKey]);
+    previousSelectionGeometryKeyRef.current = selectionGeometryKey;
+    previousSectionsRef.current = sectionGeometry;
+  }, [clearSelection, selectionGeometryKey, sectionGeometry]);
 
   // In split layout, selection paint, clipboard copy, and comment projection all retain the side
   // where acquisition began. Stack layout has one column, so its side remains undefined.

@@ -8,21 +8,24 @@ import {
   renderCodeOnlyPlannedRowText,
   renderDecoratedPlannedRowText,
 } from "../../diff/plannedRowText";
-import {
-  type DiffSectionGeometry,
-  type DiffSectionRowBounds,
-} from "../../diff/diffSectionGeometry";
+import type { DiffSectionGeometry } from "../../diff/diffSectionGeometry";
+import { findFirstRowWithBottomAfter } from "../../diff/rowWindowing";
 import type { CopySelectedRowRange } from "../../lib/diffSpatial";
-import { findFileSectionAtOffset, type FileSectionLayout } from "../../lib/fileSectionLayout";
+import {
+  findFileSectionAtOffset,
+  intersectingFileSections,
+  type FileSectionLayout,
+} from "../../lib/fileSectionLayout";
 import { fileHeaderStats, fitFileHeaderLabel } from "../../lib/fileHeader";
 import { cellRangeToCharRange, measureTextWidth, sliceTextByWidth, wrapText } from "../../lib/text";
 import type { LineCursor } from "../../lib/lineCursors";
+import { navigationPosition } from "../../lib/navigationPositions";
 import {
   contextLineStableKeySides,
-  contextLineStableKeyTarget,
-  lineStableKeyTarget,
+  isPlannedCodeReviewRow,
   type PlannedReviewRow,
 } from "../../diff/reviewRenderPlan";
+import { codeRowAddress } from "../../diff/sectionRowIndex";
 
 export type CopySelectionPoint =
   | {
@@ -94,9 +97,32 @@ export function clampCopyColumn(column: number, width: number) {
   return Math.min(Math.max(0, column), Math.max(0, width - 1));
 }
 
-/** Return whether one row bounds entry owns the requested file-local visual row. */
-function rowBoundsContainsVisualRow(bounds: DiffSectionRowBounds, visualRow: number) {
-  return bounds.height > 0 && visualRow >= bounds.top && visualRow < bounds.top + bounds.height;
+/** Seek past hidden headers and preceding wrapped lines. */
+function rowAt(geometry: DiffSectionGeometry, visualRow: number) {
+  const index = findFirstRowWithBottomAfter(geometry.rowBounds, visualRow);
+  const bounds = geometry.rowBounds[index];
+  return bounds && bounds.top <= visualRow ? index : -1;
+}
+
+/** Stream only positive-height rows intersecting an inclusive selection. */
+function* selectedRows(geometry: DiffSectionGeometry, bodyTop: number, start: number, end: number) {
+  const rows = geometry.rowBounds;
+  for (
+    let index = findFirstRowWithBottomAfter(rows, start - bodyTop);
+    index < rows.length;
+    index++
+  ) {
+    const bounds = rows[index]!;
+    if (bodyTop + bounds.top > end) break;
+    if (bounds.height > 0) yield index;
+  }
+}
+
+/** Alternate file views do not provide raw diff rows. */
+function plannedRowAt(geometry: DiffSectionGeometry, index: number) {
+  return (
+    geometry.rowIndex?.plannedRow(index, geometry.rowBounds[index]!) ?? geometry.plannedRows[index]
+  );
 }
 
 // Pinned-header points sort to (nextVisualRow - 1) so they slot right above the first visible
@@ -131,7 +157,11 @@ export function findLineCursorForClick({
     return null;
   }
 
-  for (const section of fileSectionLayouts) {
+  for (const section of intersectingFileSections(
+    fileSectionLayouts,
+    point.visualRow,
+    point.visualRow,
+  )) {
     if (point.visualRow < section.bodyTop || point.visualRow >= section.sectionBottom) {
       continue;
     }
@@ -142,17 +172,14 @@ export function findLineCursorForClick({
     }
 
     const bodyRow = point.visualRow - section.bodyTop;
-    const bounds = geometry.rowBounds.find((candidate) =>
-      rowBoundsContainsVisualRow(candidate, bodyRow),
-    );
+    const bounds = geometry.rowBounds[rowAt(geometry, bodyRow)];
     if (!bounds) {
       return null;
     }
 
-    const stableKeys = new Set([bounds.stableKey, ...bounds.stableKeys]);
-    const rowCursors = cursors.filter(
-      (cursor) => cursor.fileId === section.fileId && stableKeys.has(cursor.stableKey),
-    );
+    const rowCursors = bounds.stableKeys
+      .map((key) => cursors[navigationPosition(cursors, section.fileId, key)])
+      .filter((cursor): cursor is LineCursor => !!cursor);
     if (side === undefined) {
       return rowCursors[0] ?? null;
     }
@@ -378,7 +405,7 @@ export function findCopySelectionPoint({
   visualRow: number;
   width: number;
 }): Extract<CopySelectionPoint, { kind: "review-row" }> | null {
-  for (const section of fileSectionLayouts) {
+  for (const section of intersectingFileSections(fileSectionLayouts, visualRow, visualRow)) {
     if (
       copyDecorations &&
       section.headerTop < section.bodyTop &&
@@ -402,9 +429,7 @@ export function findCopySelectionPoint({
     }
 
     const bodyRow = visualRow - section.bodyTop;
-    const rowIndex = geometry.rowBounds.findIndex((bounds) =>
-      rowBoundsContainsVisualRow(bounds, bodyRow),
-    );
+    const rowIndex = rowAt(geometry, bodyRow);
     if (rowIndex < 0) {
       return null;
     }
@@ -483,7 +508,7 @@ export function renderCopySelectionText({
 
   const { startRow, endRow } = copySelectionBodyRange(start, end);
 
-  for (const section of fileSectionLayouts) {
+  for (const section of intersectingFileSections(fileSectionLayouts, startRow, endRow)) {
     if (section.sectionBottom <= startRow || section.headerTop > endRow) {
       continue;
     }
@@ -523,20 +548,14 @@ export function renderCopySelectionText({
       continue;
     }
 
-    const plannedRows = geometry.plannedRows;
-
-    for (let rowIndex = 0; rowIndex < geometry.rowBounds.length; rowIndex += 1) {
+    for (const rowIndex of selectedRows(geometry, section.bodyTop, startRow, endRow)) {
       const rowBounds = geometry.rowBounds[rowIndex]!;
-      const row = plannedRows[rowIndex];
-      if (!row || rowBounds.height <= 0) {
+      const row = plannedRowAt(geometry, rowIndex);
+      if (!row) {
         continue;
       }
 
       const rowTop = section.bodyTop + rowBounds.top;
-      const rowBottom = rowTop + rowBounds.height;
-      if (rowBottom <= startRow || rowTop > endRow) {
-        continue;
-      }
 
       const rowTextOptions = {
         codeHorizontalOffset,
@@ -601,7 +620,11 @@ export function expandSelectionPoint(
   } = context;
 
   // Find the section and row at this visual row.
-  for (const section of fileSectionLayouts) {
+  for (const section of intersectingFileSections(
+    fileSectionLayouts,
+    point.visualRow,
+    point.visualRow,
+  )) {
     if (
       point.visualRow < section.bodyTop ||
       point.visualRow >= section.bodyTop + section.bodyHeight
@@ -615,14 +638,12 @@ export function expandSelectionPoint(
     }
 
     const bodyRow = point.visualRow - section.bodyTop;
-    const rowIndex = geometry.rowBounds.findIndex((bounds) =>
-      rowBoundsContainsVisualRow(bounds, bodyRow),
-    );
+    const rowIndex = rowAt(geometry, bodyRow);
     if (rowIndex < 0) {
       return null;
     }
 
-    const row = geometry.plannedRows[rowIndex];
+    const row = plannedRowAt(geometry, rowIndex);
     if (!row) {
       return null;
     }
@@ -766,56 +787,45 @@ export function projectCommentSelection({
   }> = [];
   let selectedInvalidRow = false;
   let selectedGeometry: DiffSectionGeometry | undefined;
-  for (const section of fileSectionLayouts) {
+  for (const section of intersectingFileSections(fileSectionLayouts, startRow, endRow)) {
     if (section.bodyTop + section.bodyHeight <= startRow || section.bodyTop > endRow) continue;
     const geometry = sectionGeometry[section.sectionIndex];
     if (!geometry || geometry.fileViewRows !== undefined) return invalid();
     selectedGeometry = geometry;
-    const plannedRowsByKey = new Map(geometry.plannedRows.map((row) => [row.key, row] as const));
-
-    for (const bounds of geometry.rowBounds) {
+    for (const index of selectedRows(geometry, section.bodyTop, startRow, endRow)) {
+      const bounds = geometry.rowBounds[index]!;
       const rowTop = section.bodyTop + bounds.top;
       const rowBottom = rowTop + bounds.height;
-      if (bounds.height <= 0 || rowBottom <= startRow || rowTop > endRow) continue;
 
       if (bounds.expandedGapKey) {
         selectedInvalidRow = true;
         continue;
       }
 
-      const context = contextLineStableKeySides(bounds.stableKey);
-      if (context) {
-        const targetSide: ReviewSide = side === "left" ? "old" : "new";
-        selected.push({
+      const plan = geometry.rowIndex ? undefined : geometry.plannedRows[index];
+      const address =
+        geometry.rowIndex?.address(index) ??
+        (plan?.kind === "diff-row" && isPlannedCodeReviewRow(plan)
+          ? codeRowAddress(plan)
+          : undefined);
+      const selectedBefore = selected.length;
+      if (address) {
+        const { hunkIndex, oldLine, newLine, context } = address;
+        const row = {
           fileId: section.fileId,
-          hunkIndex: context.hunkIndex,
-          side: targetSide,
-          line: targetSide === "old" ? context.oldLine : context.newLine,
+          hunkIndex,
           visualRow: rowTop,
           visualEndRow: rowBottom,
-        });
-        continue;
+        };
+        if (oldLine >= 0 && (side === "left" || (side === undefined && !context))) {
+          selected.push({ ...row, side: "old", line: oldLine });
+        }
+        if (newLine >= 0 && side !== "left") {
+          selected.push({ ...row, side: "new", line: newLine });
+        }
       }
-
-      const fallbackContext = contextLineStableKeyTarget(bounds.stableKey);
-      if (fallbackContext && side !== "left") {
-        selected.push({
-          fileId: section.fileId,
-          ...fallbackContext,
-          visualRow: rowTop,
-          visualEndRow: rowBottom,
-        });
-        continue;
-      }
-
-      const targets = bounds.stableKeys
-        .map(lineStableKeyTarget)
-        .filter((target): target is NonNullable<typeof target> => target !== null)
-        .filter((target) =>
-          side === undefined ? true : target.side === (side === "left" ? "old" : "new"),
-        );
-      if (targets.length === 0) {
-        const plannedRow = plannedRowsByKey.get(bounds.key);
+      if (selected.length === selectedBefore) {
+        const plannedRow = plannedRowAt(geometry, index);
         const presentationOnly =
           plannedRow?.kind === "inline-note" ||
           plannedRow?.kind === "hunk-gap" ||
@@ -826,15 +836,6 @@ export function projectCommentSelection({
           plannedRow.row.type === "split-line" &&
           (side === "left" ? plannedRow.row.left.kind : plannedRow.row.right.kind) === "empty";
         if (!presentationOnly && !selectedSideIsSplitPadding) selectedInvalidRow = true;
-        continue;
-      }
-      for (const target of targets) {
-        selected.push({
-          fileId: section.fileId,
-          ...target,
-          visualRow: rowTop,
-          visualEndRow: rowBottom,
-        });
       }
     }
   }
@@ -897,12 +898,29 @@ export interface SelectionInvalidationFacts {
   showLineNumbers: boolean;
   showHunkHeaders: boolean;
   fileIdentities: readonly string[];
-  rowIdentities: readonly string[];
 }
 
 /** Identify geometry and semantic content changes that retire a committed selection. */
 export function selectionInvalidationIdentity(facts: SelectionInvalidationFacts) {
   return JSON.stringify(facts);
+}
+
+/** Compare changed sections directly rather than serializing the entire stream on each render. */
+export function sameSelectionRows(previous: DiffSectionGeometry[], next: DiffSectionGeometry[]) {
+  return (
+    previous === next ||
+    (previous.length === next.length &&
+      next.every((section, index) => {
+        const prior = previous[index]!.rowBounds;
+        return (
+          section.rowBounds === prior ||
+          (section.rowBounds.length === prior.length &&
+            section.rowBounds.every(
+              (row, i) => row.key === prior[i]!.key && row.height === prior[i]!.height,
+            ))
+        );
+      }))
+  );
 }
 
 export interface SelectionActionBarPlacement {
@@ -979,7 +997,7 @@ export function buildCopySelectedRowKeys({
 
   const { start, end } = normalizeCopySelectionRange(drag.anchor, drag.focus);
   const { startRow, endRow } = copySelectionBodyRange(start, end);
-  for (const section of fileSectionLayouts) {
+  for (const section of intersectingFileSections(fileSectionLayouts, startRow, endRow)) {
     if (section.bodyTop + section.bodyHeight <= startRow || section.bodyTop > endRow) {
       continue;
     }
@@ -989,12 +1007,9 @@ export function buildCopySelectedRowKeys({
       continue;
     }
 
-    for (const rowBounds of geometry.rowBounds) {
+    for (const index of selectedRows(geometry, section.bodyTop, startRow, endRow)) {
+      const rowBounds = geometry.rowBounds[index]!;
       const rowTop = section.bodyTop + rowBounds.top;
-      const rowBottom = rowTop + rowBounds.height;
-      if (rowBounds.height <= 0 || rowBottom <= startRow || rowTop > endRow) {
-        continue;
-      }
 
       // Resolve each wrapped visual line independently so paint matches clipboard clipping.
       const visualLineRanges = Array.from({ length: rowBounds.height }, (_unused, index) => {

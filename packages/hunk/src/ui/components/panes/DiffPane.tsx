@@ -55,16 +55,14 @@ import {
 } from "../../lib/hunkScroll";
 import { inlineNoteStableKey } from "../../diff/reviewRenderPlan";
 import {
-  buildLineCursors,
   clampLineCursorToViewport,
   createLineCursorStabilizer,
-  EMPTY_LINE_CURSORS,
   firstLineCursorInHunk,
   type LineCursor,
   type LineCursorBoundsLookup,
 } from "../../lib/lineCursors";
 import {
-  buildReviewVerticalStops,
+  buildReviewNavigation,
   createReviewVerticalStopStabilizer,
   type ReviewVerticalStop,
 } from "../../lib/reviewVerticalStops";
@@ -1312,9 +1310,6 @@ export function DiffPane({
         showLineNumbers,
         showHunkHeaders,
         fileIdentities: selectionContentIdentities,
-        rowIdentities: sectionGeometry.flatMap((geometry) =>
-          geometry.rowBounds.map((row) => `${row.key}:${row.height}`),
-        ),
       }),
     [
       codeHorizontalOffset,
@@ -1322,7 +1317,6 @@ export function DiffPane({
       height,
       layout,
       scrollViewport.height,
-      sectionGeometry,
       selectionContentIdentities,
       showHunkHeaders,
       showLineNumbers,
@@ -1334,10 +1328,8 @@ export function DiffPane({
     [fileSectionLayouts],
   );
 
-  const measuredLineCursors = useMemo(
-    // Nothing reads the stops while the marker is off, and enumerating them costs one object per
-    // rendered row of the whole changeset every time geometry is remeasured.
-    () => (cursorLine === "off" ? EMPTY_LINE_CURSORS : buildLineCursors(files, sectionGeometry)),
+  const { cursors: measuredLineCursors, stops: measuredReviewVerticalStops } = useMemo(
+    () => buildReviewNavigation(files, sectionGeometry, cursorLine !== "off"),
     [cursorLine, files, sectionGeometry],
   );
   const lineCursorStabilizerRef = useRef<ReturnType<typeof createLineCursorStabilizer> | null>(
@@ -1366,10 +1358,6 @@ export function DiffPane({
     onLineCursorsChange?.(lineCursors);
   }, [lineCursors, onLineCursorsChange]);
 
-  const measuredReviewVerticalStops = useMemo(
-    () => buildReviewVerticalStops(files, sectionGeometry, lineCursors),
-    [files, lineCursors, sectionGeometry],
-  );
   const reviewVerticalStopStabilizerRef = useRef<ReturnType<
     typeof createReviewVerticalStopStabilizer
   > | null>(null);

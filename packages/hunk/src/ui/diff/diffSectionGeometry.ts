@@ -5,7 +5,7 @@ import type { ReviewHunkSpan } from "../../core/review/geometry";
 import type { LayoutMode } from "../../core/run/commandInputs";
 import { measureAgentInlineNoteHeight } from "../components/panes/AgentInlineNote";
 import type { VisibleAgentNote } from "../lib/agentAnnotations";
-import type { SectionGeometry, VerticalBounds } from "../lib/diffSpatial";
+import type { SectionGeometry } from "../lib/diffSpatial";
 import { reviewRowId } from "../lib/ids";
 import type { AppTheme } from "../themes";
 import { findMaxLineNumber } from "./codeColumns";
@@ -19,30 +19,24 @@ import type { PlannedFileViewRow } from "../fileViews/renderPlan";
 import type { PlannedReviewRow } from "./reviewRenderPlan";
 import { measurePlannedRenderedRowHeight } from "./codeRowLayout";
 
-const EMPTY_EXPANDED_GAP_KEYS: ReadonlySet<string> = new Set();
-const EMPTY_VISIBLE_AGENT_NOTES: VisibleAgentNote[] = [];
+import { SectionRowIndex, type DiffSectionRowBounds } from "./sectionRowIndex";
 
-export interface DiffSectionRowBounds extends VerticalBounds {
-  key: string;
-  stableKey: string;
-  stableKeys: string[];
-  /** Exact collapsed gap that produced this synthesized source row. */
-  expandedGapKey?: string;
-  /** Selectable semantic note at this row; drafts and decoration-only cards omit it. */
-  noteTarget?: { noteId: string; hunkIndex: number };
-}
+const EMPTY_EXPANDED_GAP_KEYS: ReadonlySet<string> = new Set();
+
+export type { DiffSectionRowBounds } from "./sectionRowIndex";
 
 /**
  * Cached placeholder sizing and hunk navigation geometry for one file section.
  *
- * Copy selection occasionally needs the planned rows behind the measured bounds. The geometry
- * implementations keep that row stream lazy so ordinary scrolling/navigation retain only bounds.
+ * Copy reads individual rows through the index. Only explicit full-plan consumers
+ * materialize and retain every cell.
  */
 export interface DiffSectionGeometry extends SectionGeometry<PlannedHunkBounds> {
   /** Visible patch extents used by shared comment-range coverage validation. */
   hunkSpans: readonly ReviewHunkSpan[];
   lineNumberDigits: number;
   plannedRows: PlannedReviewRow[];
+  rowIndex?: SectionRowIndex;
   /** Alternate-view rows consume the same measured bounds while raw copy remains unavailable. */
   fileViewRows?: readonly PlannedFileViewRow[];
   rowBounds: DiffSectionRowBounds[];
@@ -159,60 +153,6 @@ function setCachedSectionGeometry(
   const cachedByFile = SECTION_GEOMETRY_CACHE.get(file) ?? {};
   cachedByFile[slot] = { key: cacheKey, geometry };
   SECTION_GEOMETRY_CACHE.set(file, cachedByFile);
-}
-
-/** Resolve planned rows only for uncommon consumers that need row content after geometry exists. */
-function createLazyPlannedRowsResolver({
-  expandedKeys,
-  file,
-  layout,
-  showHunkHeaders,
-  sourceStatus,
-  tabWidth,
-  hunkGap,
-  theme,
-  visibleAgentNotes,
-  visibleHunkIndexes,
-}: {
-  expandedKeys: ReadonlySet<string>;
-  file: DiffFile;
-  layout: Exclude<LayoutMode, "auto">;
-  showHunkHeaders: boolean;
-  sourceStatus: FileSourceStatus | undefined;
-  tabWidth: number;
-  hunkGap: number;
-  theme: AppTheme;
-  visibleAgentNotes: VisibleAgentNote[];
-  visibleHunkIndexes?: ReadonlySet<number>;
-}) {
-  let plannedRows: PlannedReviewRow[] | null = null;
-  // Geometry bounds and deferred rows must describe the same immutable input snapshot. Callers
-  // normally replace these collections; clone only the serializable planning data while preserving
-  // note callbacks so later model additions cannot silently fall outside the snapshot boundary.
-  const rowPlanInputs = {
-    expandedKeys: expandedKeys.size === 0 ? EMPTY_EXPANDED_GAP_KEYS : new Set(expandedKeys),
-    file,
-    layout,
-    showHunkHeaders,
-    sourceStatus: sourceStatus ? structuredClone(sourceStatus) : undefined,
-    tabWidth,
-    hunkGap,
-    theme,
-    visibleHunkIndexes,
-    visibleAgentNotes:
-      visibleAgentNotes.length === 0
-        ? EMPTY_VISIBLE_AGENT_NOTES
-        : visibleAgentNotes.map((note) => ({
-            ...note,
-            annotation: structuredClone(note.annotation),
-          })),
-  };
-
-  return () => {
-    plannedRows ??= buildDiffSectionRowPlan(rowPlanInputs).plannedRows;
-
-    return plannedRows;
-  };
 }
 
 interface DiffSectionRowHeightOptions {
@@ -371,7 +311,9 @@ export function measureDiffSectionGeometry(
   });
   let bodyHeight = 0;
 
+  const rowIndex = new SectionRowIndex(plannedRows.length, file, layout, theme, tabWidth);
   for (const row of plannedRows) {
+    rowIndex.record(rowBounds.length, row);
     if (row.kind === "diff-row" && row.anchorId && !hunkAnchorRows.has(row.hunkIndex)) {
       hunkAnchorRows.set(row.hunkIndex, bodyHeight);
     }
@@ -428,18 +370,7 @@ export function measureDiffSectionGeometry(
     bodyHeight += height;
   }
 
-  const resolvePlannedRows = createLazyPlannedRowsResolver({
-    expandedKeys,
-    file,
-    layout,
-    showHunkHeaders,
-    sourceStatus,
-    tabWidth,
-    hunkGap,
-    theme,
-    visibleAgentNotes,
-    visibleHunkIndexes,
-  });
+  let materialized: PlannedReviewRow[] | undefined;
   const geometry: DiffSectionGeometry = {
     bodyHeight,
     hunkAnchorRows,
@@ -447,8 +378,11 @@ export function measureDiffSectionGeometry(
     hunkSpans: file.metadata.hunks,
     lineNumberDigits,
     get plannedRows() {
-      return resolvePlannedRows();
+      return (materialized ??= rowBounds.map((bounds, index) =>
+        rowIndex.plannedRow(index, bounds),
+      ));
     },
+    rowIndex,
     rowBounds,
     rowBoundsByKey,
     rowBoundsByStableKey,

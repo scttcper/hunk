@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createVisibleAgentNote, type VisibleAgentNote } from "../lib/agentAnnotations";
 import { measureDiffSectionGeometry } from "./diffSectionGeometry";
+import { buildDiffSectionRowPlan } from "./diffSectionRowPlan";
 import { resolveTheme } from "../themes";
 import {
   createTestDiffFile,
@@ -10,6 +11,45 @@ import {
 
 describe("measureDiffSectionGeometry", () => {
   const theme = resolveTheme("github-dark-default", null);
+
+  for (const layout of ["split", "unified"] as const) {
+    test(`${layout} indexed rows match plain planning across changes, notes and expanded context`, () => {
+      const tail = lines("same", "\t日本語", "", "last");
+      const after = lines("new", "extra") + tail;
+      const file = createTestDiffFile({ before: lines("old") + tail, after, context: 1 });
+      const visibleAgentNotes = [
+        createVisibleAgentNote(file.metadata.hunks, {
+          id: "comment",
+          annotation: { newRange: [1, 1], summary: "review" },
+        }),
+      ];
+      const expandedKeys = new Set(["trailing:0"]);
+      const sourceStatus = { kind: "loaded", text: after } as const;
+      const geometry = measureDiffSectionGeometry(
+        file,
+        layout,
+        true,
+        theme,
+        visibleAgentNotes,
+        100,
+        true,
+        false,
+        expandedKeys,
+        sourceStatus,
+      );
+      const expected = buildDiffSectionRowPlan({
+        file,
+        layout,
+        theme,
+        showHunkHeaders: true,
+        visibleAgentNotes,
+        expandedKeys,
+        sourceStatus,
+      });
+      expect(geometry.rowBounds.some((row) => row.expandedGapKey)).toBe(true);
+      expect(geometry.plannedRows).toEqual(expected.plannedRows);
+    });
+  }
 
   test("omits notes owned by scoped-out hunks and restores them when the scope clears", () => {
     const before = Array.from({ length: 40 }, (_, index) => `line ${index + 1}\n`).join("");

@@ -3,13 +3,7 @@ import { normalizedReviewSourceLines } from "../../core/review/geometry";
 import { DEFAULT_TAB_WIDTH } from "../../core/run/tabWidth";
 import { sanitizeTerminalLine, sanitizeTerminalSpans } from "../../lib/terminalText";
 import { expandDiffTabs } from "./codeColumns";
-import type {
-  CollapsedGapPosition,
-  DiffRow,
-  RenderSpan,
-  SplitLineCell,
-  UnifiedLineCell,
-} from "./diffRows";
+import type { DiffRow, RenderSpan, SplitLineCell } from "./diffRows";
 
 export type ExpansionLayout = "split" | "unified";
 
@@ -52,59 +46,35 @@ function spansFor(line: string | undefined, tabWidth: number): RenderSpan[] {
   return text.length > 0 ? [{ text }] : [];
 }
 
-function buildSplitContextRow(
-  fileId: string,
-  hunkIndex: number,
-  position: CollapsedGapPosition,
-  index: number,
+/** Recreate an expanded context row from its already sanitized spans. */
+export function expandedContextRow(
+  layout: ExpansionLayout,
+  base: { fileId: string; hunkIndex: number; key: string; expandedGapKey: string },
   oldLineNumber: number,
   newLineNumber: number,
   spans: RenderSpan[],
-): Extract<DiffRow, { type: "split-line" }> {
+): Extract<DiffRow, { type: "split-line" | "unified-line" }> {
+  if (layout === "unified") {
+    return {
+      ...base,
+      type: "unified-line",
+      isExpansionRow: true,
+      cell: { kind: "context", sign: " ", oldLineNumber, newLineNumber, spans },
+    };
+  }
+
   const cell = (lineNumber: number): SplitLineCell => ({
     kind: "context",
     sign: " ",
     lineNumber,
     spans,
   });
-
   return {
+    ...base,
     type: "split-line",
-    key: `${fileId}:expanded:${position}:${hunkIndex}:${index}`,
-    fileId,
-    hunkIndex,
+    isExpansionRow: true,
     left: cell(oldLineNumber),
     right: cell(newLineNumber),
-    isExpansionRow: true,
-    expandedGapKey: reviewGapId(position, hunkIndex),
-  };
-}
-
-function buildUnifiedContextRow(
-  fileId: string,
-  hunkIndex: number,
-  position: CollapsedGapPosition,
-  index: number,
-  oldLineNumber: number,
-  newLineNumber: number,
-  spans: RenderSpan[],
-): Extract<DiffRow, { type: "unified-line" }> {
-  const cell: UnifiedLineCell = {
-    kind: "context",
-    sign: " ",
-    oldLineNumber,
-    newLineNumber,
-    spans,
-  };
-
-  return {
-    type: "unified-line",
-    key: `${fileId}:expanded:${position}:${hunkIndex}:${index}`,
-    fileId,
-    hunkIndex,
-    cell,
-    isExpansionRow: true,
-    expandedGapKey: reviewGapId(position, hunkIndex),
   };
 }
 
@@ -201,25 +171,18 @@ export function expandCollapsedRows(
         : spansFor(text, tabWidth);
 
       result.push(
-        layout === "split"
-          ? buildSplitContextRow(
-              row.fileId,
-              row.hunkIndex,
-              row.position,
-              offset,
-              oldLineNumber,
-              newLineNumber,
-              spans,
-            )
-          : buildUnifiedContextRow(
-              row.fileId,
-              row.hunkIndex,
-              row.position,
-              offset,
-              oldLineNumber,
-              newLineNumber,
-              spans,
-            ),
+        expandedContextRow(
+          layout,
+          {
+            fileId: row.fileId,
+            hunkIndex: row.hunkIndex,
+            key: `${row.fileId}:expanded:${row.position}:${row.hunkIndex}:${offset}`,
+            expandedGapKey: key,
+          },
+          oldLineNumber,
+          newLineNumber,
+          spans,
+        ),
       );
     }
   }

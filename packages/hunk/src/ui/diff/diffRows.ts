@@ -287,7 +287,7 @@ function cleanDiffLine(line: string | undefined, tabWidth: number) {
 }
 
 /** Build the normalized render model for one split-view cell. */
-function makeSplitCell(
+export function makeSplitCell(
   kind: SplitLineCell["kind"],
   lineNumber: number | undefined,
   rawLine: string | undefined,
@@ -341,7 +341,7 @@ function makeSplitCell(
 }
 
 /** Build the normalized render model for one unified-view cell. */
-function makeUnifiedCell(
+export function makeUnifiedCell(
   kind: UnifiedLineCell["kind"],
   oldLineNumber: number | undefined,
   newLineNumber: number | undefined,

@@ -25,7 +25,10 @@ export interface VisibleRowIndexWindow {
  * Find the first row whose bottom edge is after the visible top boundary.
  * Requires row bounds to be sorted by non-decreasing row bottom.
  */
-function findFirstRowWithBottomAfter(rowBounds: DiffSectionGeometry["rowBounds"], top: number) {
+export function findFirstRowWithBottomAfter(
+  rowBounds: DiffSectionGeometry["rowBounds"],
+  top: number,
+) {
   let low = 0;
   let high = rowBounds.length - 1;
   let result = rowBounds.length;

@@ -3,8 +3,12 @@ import { heapStats } from "bun:jsc";
 import { performance } from "node:perf_hooks";
 import { measureDiffSectionGeometry } from "../packages/hunk/src/ui/diff/diffSectionGeometry";
 import { resolveTheme } from "../packages/hunk/src/ui/themes";
-import { buildLineCursors } from "../packages/hunk/src/ui/lib/lineCursors";
-import { buildReviewVerticalStops } from "../packages/hunk/src/ui/lib/reviewVerticalStops";
+import {
+  buildReviewNavigation,
+  findNextReviewVerticalStop,
+} from "../packages/hunk/src/ui/lib/reviewVerticalStops";
+import { renderCopySelectionText } from "../packages/hunk/src/ui/components/panes/copySelection";
+import { buildFileSectionLayouts } from "../packages/hunk/src/ui/lib/fileSectionLayout";
 import {
   createGiantSingleDiffFile,
   createLargeSplitStreamBootstrap,
@@ -15,6 +19,7 @@ import {
 
 type MemorySample = {
   rssBytes: number;
+  externalBytes: number;
   jscHeapSizeBytes: number;
   jscExtraMemorySizeBytes: number;
   jscObjectCount: number;
@@ -96,6 +101,7 @@ function sampleMemory(options: CliOptions): MemorySample {
   const jscHeap = heapStats();
   return {
     rssBytes: process.memoryUsage.rss(),
+    externalBytes: process.memoryUsage().external,
     jscHeapSizeBytes: jscHeap.heapSize,
     jscExtraMemorySizeBytes: jscHeap.extraMemorySize,
     jscObjectCount: jscHeap.objectCount,
@@ -103,6 +109,7 @@ function sampleMemory(options: CliOptions): MemorySample {
 }
 
 function printMemory(prefix: string, sample: MemorySample) {
+  console.log(`METRIC ${prefix}_external_bytes=${sample.externalBytes}`);
   console.log(`METRIC ${prefix}_rss_bytes=${sample.rssBytes}`);
   console.log(`METRIC ${prefix}_jsc_heap_size_bytes=${sample.jscHeapSizeBytes}`);
   console.log(`METRIC ${prefix}_jsc_extra_memory_size_bytes=${sample.jscExtraMemorySizeBytes}`);
@@ -144,13 +151,13 @@ printMemory("after_geometry", afterGeometry);
 // Exercise real navigation before first copy so eager row-content materialization appears in
 // retained heap rather than hiding in the copy-only upper bound. Keep both projections live.
 const navigationStart = performance.now();
-const cursors = buildLineCursors(bootstrap.changeset.files, geometries);
-const stops = buildReviewVerticalStops(bootstrap.changeset.files, geometries, cursors);
+const { cursors, stops } = buildReviewNavigation(bootstrap.changeset.files, geometries, true);
 const navigationMs = performance.now() - navigationStart;
 const afterNavigation = sampleMemory(options);
 printMemory("after_navigation", afterNavigation);
 console.log(`METRIC navigation_ms=${navigationMs.toFixed(2)}`);
 console.log(`METRIC navigation_stops=${stops.length}`);
+console.log(`METRIC navigation_cursors=${cursors.length}`);
 
 // Materialize lazy row streams as an upper-bound diagnostic for copy-selection consumers.
 const materializeStart = performance.now();
@@ -185,10 +192,9 @@ console.log(
 console.log(`METRIC files=${options.fileCount}`);
 console.log(`METRIC lines_per_file=${options.linesPerFile}`);
 
-// Measure the deferred first-copy path at the giant-file scale where rebuilding the complete plan
-// can become interaction-visible. Keep this after retained-memory samples so fixture construction
-// does not contaminate the moderate all-files geometry deltas above.
+// Include index construction in geometry and exercise reverse lookup before copying.
 const giantFile = createGiantSingleDiffFile(options.fileCount + 1);
+const giantStart = performance.now();
 const giantGeometry = measureDiffSectionGeometry(
   giantFile,
   "split",
@@ -197,6 +203,47 @@ const giantGeometry = measureDiffSectionGeometry(
   [],
   options.width,
 );
+const giantNavigationStart = performance.now();
+const giant = buildReviewNavigation([giantFile], [giantGeometry], true);
+const firstStepStart = performance.now();
+const firstStep = findNextReviewVerticalStop(giant.stops, giant.stops[0]!, 1);
+const firstStepEnd = performance.now();
+if (firstStep !== giant.stops[1]) throw new Error("Unexpected first step");
+console.log(`METRIC giant_geometry_ms=${(giantNavigationStart - giantStart).toFixed(2)}`);
+console.log(`METRIC giant_navigation_ms=${(firstStepStart - giantNavigationStart).toFixed(2)}`);
+console.log(`METRIC giant_navigation_stops=${giant.stops.length}`);
+console.log(
+  `METRIC giant_geometry_through_first_step_ms=${(firstStepEnd - giantStart).toFixed(2)}`,
+);
+
+const { width } = options;
+const files = [giantFile];
+const fileSectionLayouts = buildFileSectionLayouts(files, [giantGeometry.bodyHeight]);
+const last = giantGeometry.bodyHeight - 1;
+const shortCopyStart = performance.now();
+const text = renderCopySelectionText({
+  context: {
+    codeHorizontalOffset: 0,
+    copyDecorations: false,
+    files,
+    fileSectionLayouts,
+    headerLabelWidth: width,
+    headerStatsWidth: 0,
+    layout: "split",
+    reserveAddNoteColumn: false,
+    sectionGeometry: [giantGeometry],
+    showHunkHeaders: true,
+    showLineNumbers: true,
+    width,
+    wrapLines: false,
+  },
+  start: { kind: "review-row", visualRow: last - 2, column: Math.ceil(width / 2) },
+  end: { kind: "review-row", visualRow: last, column: width - 1 },
+});
+console.log(`METRIC giant_short_copy_ms=${(performance.now() - shortCopyStart).toFixed(2)}`);
+console.log(`METRIC giant_short_copy_chars=${text.length}`);
+
+// Keep the historical full-plan diagnostic separate from actual clipboard work.
 const giantMaterializeStart = performance.now();
 const giantMaterializedRows = giantGeometry.plannedRows.length;
 console.log(

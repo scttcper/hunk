@@ -2,10 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { createTestDiffFile, lines } from "../../../../../test/helpers/diff-helpers";
 import { measureDiffSectionGeometry, type DiffSectionGeometry } from "../diff/diffSectionGeometry";
 import { createVisibleAgentNote } from "./agentAnnotations";
-import { buildLineCursors, type LineCursor } from "./lineCursors";
+import type { LineCursor } from "./lineCursors";
 import { resolveTheme } from "../themes";
 import {
-  buildReviewVerticalStops,
+  buildReviewNavigation,
+  type ReviewVerticalStop,
   createReviewVerticalStopStabilizer,
   findLineCursorAboveNoteStop,
   findNextReviewNoteStop,
@@ -15,13 +16,26 @@ import {
 const theme = resolveTheme("github-dark-default", null);
 
 /** Summarize mixed stops for ordering assertions. */
-function stopLabel(stop: ReturnType<typeof buildReviewVerticalStops>[number]) {
+function stopLabel(stop: ReviewVerticalStop) {
   return stop.kind === "note"
     ? `note:${stop.noteId}`
     : `line:${stop.cursor.target.side}:${stop.cursor.target.line}`;
 }
 
 describe("review vertical stops", () => {
+  test("steps across file boundaries after reordering cached sections with identical anchors", () => {
+    const files = ["a", "b"].map((id) =>
+      createTestDiffFile({ id, path: id, before: lines("old"), after: lines("new") }),
+    );
+    const sections = files.map((file) =>
+      measureDiffSectionGeometry(file, "split", true, theme, [], 80),
+    );
+    const { stops } = buildReviewNavigation(files, sections, true);
+    expect(findNextReviewVerticalStop(stops, stops[1]!, 1)).toBe(stops[2]!);
+    const reordered = buildReviewNavigation(files.reverse(), sections.reverse(), true);
+    expect(findNextReviewVerticalStop(reordered.stops, stops[0]!, -1)).toBe(stops[3]!);
+  });
+
   for (const layout of ["split", "unified"] as const) {
     test(`${layout} note-free navigation leaves copy-selection rows lazy`, () => {
       const file = createTestDiffFile({
@@ -30,14 +44,15 @@ describe("review vertical stops", () => {
         context: 1,
       });
       const geometry = measureDiffSectionGeometry(file, layout, true, theme, [], 80);
-      const cursors = buildLineCursors([file], [geometry]);
       Object.defineProperty(geometry, "plannedRows", {
         get() {
           throw new Error("Navigation must not materialize copy-selection rows");
         },
       });
 
-      const stops = buildReviewVerticalStops([file], [geometry], cursors);
+      const { cursors, stops } = buildReviewNavigation([file], [geometry], true);
+      expect(buildReviewNavigation([file], [geometry], true).stops).toBe(stops);
+      expect(buildReviewNavigation([file], [geometry], false)).toEqual({ cursors: [], stops: [] });
       expect(stops).toEqual(cursors.map((cursor) => ({ kind: "line", cursor })));
     });
   }
@@ -73,13 +88,16 @@ describe("review vertical stops", () => {
       }),
     ];
     const geometry = measureDiffSectionGeometry(file, "unified", true, theme, notes, 80);
-    const cursors = buildLineCursors([file], [geometry]);
     Object.defineProperty(geometry, "plannedRows", {
       get() {
         throw new Error("Navigation must not materialize copy-selection rows");
       },
     });
-    const stops = buildReviewVerticalStops([file], [geometry], cursors);
+    const { stops } = buildReviewNavigation([file], [geometry], true);
+    expect(buildReviewNavigation([file], [geometry], false).stops.map(stopLabel)).toEqual([
+      "note:root",
+      "note:reply",
+    ]);
     const labels = stops.map(stopLabel);
     const changedLine = labels.indexOf("line:new:3");
 
@@ -130,11 +148,7 @@ describe("review vertical stops", () => {
           thread: { noteId, depth: 0 },
         });
         const geometry = measureDiffSectionGeometry(file, layout, true, theme, [note], 80);
-        const stops = buildReviewVerticalStops(
-          [file],
-          [geometry],
-          buildLineCursors([file], [geometry]),
-        );
+        const { stops } = buildReviewNavigation([file], [geometry], true);
         expect(stops.filter((stop) => stop.kind === "note").map((stop) => stop.noteId)).toEqual(
           expected,
         );
@@ -229,7 +243,7 @@ describe("review vertical stops", () => {
       rowBoundsByStableKey: new Map(),
     } satisfies DiffSectionGeometry;
 
-    const stops = buildReviewVerticalStops([file], [geometry], [first, second]);
+    const { stops } = buildReviewNavigation([file], [geometry], true);
     expect(stops.map(stopLabel)).toEqual(["line:new:1", "note:view-note", "line:new:2"]);
     expect(findNextReviewNoteStop(stops, stops[0]!, 1)?.noteId).toBe("view-note");
     expect(findNextReviewNoteStop(stops, stops[2]!, -1)?.noteId).toBe("view-note");

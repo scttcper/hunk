@@ -5,75 +5,117 @@
  */
 import type { DiffFile } from "../../core/changeset/model";
 import type { DiffSectionGeometry } from "../diff/diffSectionGeometry";
-import type { LineCursor } from "./lineCursors";
+import { contextLineStableKeyTarget, lineStableKeyTarget } from "../diff/reviewRenderPlan";
+import {
+  appendNavigationSection,
+  navigationPosition,
+  shareLinePositions,
+  type LineCursor,
+  type ReviewVerticalStop,
+} from "./navigationPositions";
 
-export type ReviewVerticalStop =
-  | { kind: "line"; cursor: LineCursor }
-  | {
-      kind: "note";
-      fileId: string;
-      hunkIndex: number;
-      noteId: string;
-      stableKey: string;
-    };
+export type { ReviewVerticalStop } from "./navigationPositions";
 
 export const EMPTY_REVIEW_VERTICAL_STOPS: ReviewVerticalStop[] = [];
 
-const indexesByStopList = new WeakMap<ReviewVerticalStop[], Map<string, number>>();
-
-/** Identify one stop independently of newly allocated wrapper objects. */
-function reviewVerticalStopId(stop: ReviewVerticalStop) {
+/** Locate a stop by semantic identity, even after a layout change replaces the wrapper. */
+function stopPosition(stops: ReviewVerticalStop[], stop: ReviewVerticalStop) {
   return stop.kind === "line"
-    ? `line\u0000${stop.cursor.fileId}\u0000${stop.cursor.stableKey}`
-    : `note\u0000${stop.fileId}\u0000${stop.noteId}`;
+    ? navigationPosition(stops, stop.cursor.fileId, stop.cursor.stableKey)
+    : navigationPosition(stops, stop.fileId, `note:${stop.noteId}`);
 }
 
-/** Flatten canonical measured rows into source-line and semantic-note stops. */
-export function buildReviewVerticalStops(
-  files: DiffFile[],
-  sectionGeometry: DiffSectionGeometry[],
-  lineCursors: LineCursor[],
-): ReviewVerticalStop[] {
-  const lineCursorByKey = new Map(
-    lineCursors.map((cursor) => [`${cursor.fileId}\u0000${cursor.stableKey}`, cursor] as const),
-  );
+interface ReviewNavigation {
+  cursors: LineCursor[];
+  stops: ReviewVerticalStop[];
+}
 
-  return files.flatMap((file, sectionIndex) => {
-    const geometry = sectionGeometry[sectionIndex];
-    if (!geometry) return [];
+const sectionNavigation = new WeakMap<DiffSectionGeometry, ReviewNavigation>();
 
-    // Alternate views already own a mounted row plan. Diff geometry carries just the measured
-    // note target, so keyboard navigation never materializes its lazy copy-selection content.
-    const fileViewRowByStableKey = geometry.fileViewRows
-      ? new Map(geometry.fileViewRows.map((row) => [row.stableKey, row] as const))
-      : undefined;
-    const stops: ReviewVerticalStop[] = [];
+/** Emit both projections in visual order, sharing each cursor with its vertical stop. */
+function buildSectionNavigation(
+  fileId: string,
+  geometry: DiffSectionGeometry,
+  includeLines: boolean,
+): ReviewNavigation {
+  const cached = includeLines && sectionNavigation.get(geometry);
+  if (cached) return cached;
+  const cursors: LineCursor[] = [];
+  const stops: ReviewVerticalStop[] = [];
+  const { rowBounds, rowIndex, fileViewRows } = geometry;
 
-    for (const bounds of geometry.rowBounds) {
-      const fileViewRow = fileViewRowByStableKey?.get(bounds.stableKey);
-      const target =
-        fileViewRow?.kind === "inline-note"
-          ? fileViewRow.note.source !== "draft" && fileViewRow.note.thread?.noteId
-            ? { noteId: fileViewRow.note.thread.noteId, hunkIndex: fileViewRow.hunkIndex }
-            : undefined
-          : bounds.noteTarget;
-      if (target) {
-        stops.push({ kind: "note", fileId: file.id, ...target, stableKey: bounds.stableKey });
-        continue;
-      }
+  function addLine(
+    stableKey: string,
+    hunkIndex: number,
+    side: "old" | "new",
+    line: number,
+    expandedGapKey?: string,
+  ) {
+    const cursor: LineCursor = { fileId, stableKey, hunkIndex, target: { side, line } };
+    if (expandedGapKey) cursor.expandedGapKey = expandedGapKey;
+    cursors.push(cursor);
+    stops.push({ kind: "line", cursor });
+  }
 
-      const stableKeys = [
-        bounds.stableKey,
-        ...bounds.stableKeys.filter((key) => key !== bounds.stableKey),
-      ];
-      for (const stableKey of stableKeys) {
-        const cursor = lineCursorByKey.get(`${file.id}\u0000${stableKey}`);
-        if (cursor) stops.push({ kind: "line", cursor });
-      }
+  for (let i = 0; i < rowBounds.length; i++) {
+    const bounds = rowBounds[i]!;
+    const view = fileViewRows?.[i];
+    const target =
+      view?.kind === "inline-note"
+        ? view.note.source !== "draft" && view.note.thread?.noteId
+          ? { noteId: view.note.thread.noteId, hunkIndex: view.hunkIndex }
+          : undefined
+        : bounds.noteTarget;
+    if (target) {
+      stops.push({ kind: "note", fileId, ...target, stableKey: bounds.stableKey });
+      continue;
     }
+    if (!includeLines) continue;
+    if (rowIndex) {
+      const { hunkIndex, oldLine, newLine, context } = rowIndex.address(i);
+      // Context aliases address one new-side stop. Paired changes stop on the left first.
+      if (!context && oldLine >= 0) addLine(bounds.stableKey, hunkIndex, "old", oldLine);
+      if (newLine >= 0)
+        addLine(
+          !context && oldLine >= 0 ? bounds.stableKeys[1]! : bounds.stableKey,
+          hunkIndex,
+          "new",
+          newLine,
+          bounds.expandedGapKey,
+        );
+      continue;
+    }
+    // Alternate views expose anchors, not Pierre source coordinates.
+    const context = contextLineStableKeyTarget(bounds.stableKey);
+    for (const key of bounds.stableKeys) {
+      const anchor = context ?? lineStableKeyTarget(key);
+      if (anchor) addLine(key, anchor.hunkIndex, anchor.side, anchor.line, bounds.expandedGapKey);
+      if (context) break;
+    }
+  }
+  const result = { cursors, stops };
+  shareLinePositions(cursors, stops);
+  if (includeLines) sectionNavigation.set(geometry, result);
+  return result;
+}
 
-    return stops;
-  });
+/** Combine cached file projections without rebuilding unchanged cursor and note objects. */
+export function buildReviewNavigation(
+  files: DiffFile[],
+  sections: DiffSectionGeometry[],
+  includeLines: boolean,
+): ReviewNavigation {
+  const cursors: LineCursor[] = [];
+  const stops: ReviewVerticalStop[] = [];
+  for (let i = 0; i < files.length; i++) {
+    const geometry = sections[i];
+    if (!geometry) continue;
+    const section = buildSectionNavigation(files[i]!.id, geometry, includeLines);
+    if (files.length === 1) return section;
+    appendNavigationSection(cursors, files[i]!.id, section.cursors);
+    appendNavigationSection(stops, files[i]!.id, section.stops);
+  }
+  return { cursors, stops };
 }
 
 /** Reuse the previous stop list when remeasurement preserved the same visual targets. */
@@ -82,9 +124,15 @@ export function reuseEquivalentReviewVerticalStops(
   next: ReviewVerticalStop[],
 ) {
   return previous.length === next.length &&
-    next.every(
-      (stop, index) => reviewVerticalStopId(stop) === reviewVerticalStopId(previous[index]!),
-    )
+    next.every((stop, index) => {
+      const prior = previous[index]!;
+      if (stop === prior) return true;
+      return stop.kind === "line"
+        ? prior.kind === "line" &&
+            stop.cursor.fileId === prior.cursor.fileId &&
+            stop.cursor.stableKey === prior.cursor.stableKey
+        : prior.kind === "note" && stop.fileId === prior.fileId && stop.noteId === prior.noteId;
+    })
     ? previous
     : next;
 }
@@ -102,16 +150,6 @@ export function createReviewVerticalStopStabilizer() {
   };
 }
 
-/** Index one stable stop list so repeated vertical movement stays constant-time. */
-function reviewVerticalStopIndexes(stops: ReviewVerticalStop[]) {
-  let indexes = indexesByStopList.get(stops);
-  if (!indexes) {
-    indexes = new Map(stops.map((stop, index) => [reviewVerticalStopId(stop), index]));
-    indexesByStopList.set(stops, indexes);
-  }
-  return indexes;
-}
-
 /** Move through mixed review stops, clamping at the first and last rendered target. */
 export function findNextReviewVerticalStop(
   stops: ReviewVerticalStop[],
@@ -119,8 +157,7 @@ export function findNextReviewVerticalStop(
   delta: number,
 ): ReviewVerticalStop | null {
   if (stops.length === 0) return null;
-  const currentId = current ? reviewVerticalStopId(current) : null;
-  const currentIndex = currentId ? (reviewVerticalStopIndexes(stops).get(currentId) ?? -1) : -1;
+  const currentIndex = current ? stopPosition(stops, current) : -1;
   if (currentIndex < 0) return delta < 0 ? (stops.at(-1) ?? null) : (stops[0] ?? null);
   const nextIndex = Math.min(Math.max(currentIndex + delta, 0), stops.length - 1);
   return stops[nextIndex] ?? null;
@@ -146,11 +183,9 @@ export function findNextReviewNoteStop(
     }
   }
 
-  const currentIndex = current
-    ? (reviewVerticalStopIndexes(stops).get(reviewVerticalStopId(current)) ?? -1)
-    : -1;
+  const currentIndex = current ? stopPosition(stops, current) : -1;
   const candidates = notes.filter((note) => {
-    const index = reviewVerticalStopIndexes(stops).get(reviewVerticalStopId(note)) ?? -1;
+    const index = stopPosition(stops, note);
     return delta > 0 ? index > currentIndex : currentIndex < 0 || index < currentIndex;
   });
   const nearest = delta > 0 ? candidates[0] : candidates.at(-1);

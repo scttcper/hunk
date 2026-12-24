@@ -22,6 +22,7 @@ import {
   projectCommentSelection,
   renderCopySelectionText,
   resolveCopySelectionSide,
+  sameSelectionRows,
   selectionInvalidationIdentity,
   type CopySelectionContext,
   type CopySelectionDrag,
@@ -122,7 +123,6 @@ describe("selectionInvalidationIdentity", () => {
     showLineNumbers: true,
     showHunkHeaders: true,
     fileIdentities: ["file:key:content-a"],
-    rowIdentities: ["row:a:1"],
   };
 
   test("changes for semantic content and height-only resize facts", () => {
@@ -132,6 +132,19 @@ describe("selectionInvalidationIdentity", () => {
     expect(
       selectionInvalidationIdentity({ ...base, fileIdentities: ["file:key:content-b"] }),
     ).not.toBe(selectionInvalidationIdentity(base));
+  });
+
+  test("compares keys and heights even when remeasurement replaces the section", () => {
+    const { sectionGeometry } = buildMultiFileTestContext({ files: [createDiffFile()] });
+    const section = sectionGeometry[0]!;
+    const rowBounds = section.rowBounds.map((row) => ({ ...row }));
+    const next = [{ ...section, rowBounds }];
+    expect(sameSelectionRows(sectionGeometry, next)).toBe(true);
+    rowBounds[0]!.height++;
+    expect(sameSelectionRows(sectionGeometry, next)).toBe(false);
+    rowBounds[0]!.height--;
+    rowBounds[0]!.key += "-changed";
+    expect(sameSelectionRows(sectionGeometry, next)).toBe(false);
   });
 });
 
@@ -401,6 +414,46 @@ describe("clampCopyColumn", () => {
     expect(clampCopyColumn(5, 0)).toBe(0);
   });
 });
+
+for (const layout of ["split", "unified"] as const) {
+  test(`${layout} copies the last line without reading the full plan or earlier cells`, () => {
+    const file = createTestDiffFile({
+      id: "tail",
+      path: "tail.ts",
+      before: "",
+      after: "early\n".repeat(1000) + "last 日本語\n",
+    });
+    const { context, sectionGeometry, fileSectionLayouts } = buildMultiFileTestContext({
+      files: [file],
+      layout,
+      copyDecorations: false,
+    });
+    const geometry = sectionGeometry[0]!;
+    Object.defineProperty(geometry, "plannedRows", {
+      get() {
+        throw new Error("read full plan");
+      },
+    });
+    Object.defineProperty(file.metadata.additionLines, 1, {
+      get() {
+        throw new Error("replayed early line");
+      },
+    });
+    const visualRow = fileSectionLayouts[0]!.bodyTop + geometry.rowBounds.at(-1)!.top;
+    const start = { kind: "review-row" as const, visualRow, column: layout === "split" ? 60 : 0 };
+    const end = { ...start, column: 119 };
+    expect(renderCopySelectionText({ context, start, end })).toBe("last 日本語");
+    expect(expandSelectionPoint(start, 3, context)).not.toBeNull();
+    expect(
+      projectCommentSelection({
+        drag: { anchor: start, focus: end, moved: true },
+        fileSectionLayouts,
+        sectionGeometry,
+        side: "right",
+      }).ok,
+    ).toBe(true);
+  });
+}
 
 describe("findLineCursorForClick", () => {
   test("resolves exact split sides and treats context rows as one cursor", () => {

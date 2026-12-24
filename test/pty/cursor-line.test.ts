@@ -130,6 +130,17 @@ describe("PTY current line", () => {
       const steppedLens = stepped.split("Current line").at(-1) ?? "";
       expect(steppedLens).toContain("export const line05 = 5;");
 
+      await session.press("down");
+      await harness.waitForSnapshot(
+        session,
+        (text) => text.split("Current line").at(-1)?.includes("line06 = 6;") === true,
+      );
+      await session.press("up");
+      await harness.waitForSnapshot(
+        session,
+        (text) => text.split("Current line").at(-1)?.includes("line05 = 5;") === true,
+      );
+
       await session.press("pagedown");
       const scrolled = await session.text({ immediate: true });
       expect(scrolled).not.toContain("export const line01 = 1;");

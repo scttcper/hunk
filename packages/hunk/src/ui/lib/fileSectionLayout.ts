@@ -122,15 +122,14 @@ function findFirstPotentiallyIntersectingSectionIndex(
   return result;
 }
 
-/** Collect every file section that intersects one absolute review-stream range. */
-export function collectIntersectingFileSectionIds(
+/** Seek to the first intersecting file and stream sections through the inclusive end. */
+export function* intersectingFileSections(
   fileSectionLayouts: FileSectionLayout[],
   minY: number,
   maxY: number,
 ) {
-  const next = new Set<string>();
   if (fileSectionLayouts.length === 0 || maxY < minY) {
-    return next;
+    return;
   }
 
   // Layouts are ordered by stream position. Binary-search to the first section that can overlap
@@ -142,9 +141,20 @@ export function collectIntersectingFileSectionIds(
       break;
     }
 
-    next.add(layout.fileId);
+    yield layout;
   }
+}
 
+/** Collect every file section that intersects one absolute review-stream range. */
+export function collectIntersectingFileSectionIds(
+  fileSectionLayouts: FileSectionLayout[],
+  minY: number,
+  maxY: number,
+) {
+  const next = new Set<string>();
+  for (const section of intersectingFileSections(fileSectionLayouts, minY, maxY)) {
+    next.add(section.fileId);
+  }
   return next;
 }
 
